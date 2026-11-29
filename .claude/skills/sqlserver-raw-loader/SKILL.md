@@ -130,6 +130,13 @@ python src/common/sqlserver_loader.py verify              # check counts and key
   self-references (account parent -> account, plan replaced_by -> plan).
 - The referenced column must be the referenced table's primary key or have a unique constraint;
   if not, stop with a clear error.
+- **Load order must respect every relationship** (checked when the config is loaded, for every command):
+  each `relationships` entry must reference the SAME dataset (self-reference) or a dataset with a LOWER
+  `load_order`. Otherwise stop with a clear error, for example:
+  "member_enrollment.COBRA_ELECTION_ID references cobra_election (load_order 10), which loads after
+  member_enrollment (load_order 7). Give the referenced dataset a lower load_order."
+  Reason: the full load inserts parents first and `create --rebuild` drops children first, both by
+  `load_order`; a forward reference would make every load fail with a raw SQL Server error.
 
 ### DDL files (command `ddl`)
 Write these files, overwriting previous versions, with a header comment (generated date, config version,
@@ -158,8 +165,11 @@ changes after the tables were created (new rules, new columns, longer lengths), 
    using the schema file's type. Any conversion failure stops the run before loading (report dataset,
    row number and column; mask the value if the column is sensitive).
    Also check, before loading: no NULL or blank primary key value, and no text value longer than its
-   column's NVARCHAR length (read the length from the generated DDL rule, the same `nvarchar_length`
-   / `column_ddl` functions). Report dataset, row number, column and length only - never the value.
+   column's NVARCHAR length. The length MUST come from the column's FINAL SQL type - the same type
+   written in the DDL (for a foreign key column that is the referenced column's type) - never from the
+   column's own data. Use one helper (`final_length(ds, column)`) that reads the length out of the final
+   type, and use it for BOTH this check and the `setinputsizes` parameter sizes of payer inserts.
+   Report dataset, row number, column and length only - never the value.
 3. Open ONE transaction (`autocommit = False`):
    a. `DELETE` from payer tables in REVERSE load order (children first). Do not use `TRUNCATE`
       (it fails on tables referenced by foreign keys).
@@ -224,6 +234,8 @@ python src/common/sqlserver_loader.py verify
 - Never build SQL by concatenating data values (always parameters).
 - Never give a foreign key column a different type or length from the column it references.
 - Never write an unbracketed table or column name in generated SQL.
+- Never let a relationship reference a dataset with a higher `load_order`.
+- Never size a length check or insert parameter from anything other than the column's final DDL type.
 - Never leave a partial load: one transaction, full rollback on failure.
 - Never use TRUNCATE on payer tables; never drop tables without `--rebuild` and typed confirmation.
 - Never print, log or export unmasked sensitive values.
@@ -239,3 +251,9 @@ python src/common/sqlserver_loader.py verify
   3. NVARCHAR length = smallest of 50/100/255/500/1000/4000 that is at least 2 x the longest value;
   4. every identifier bracketed in all generated SQL via one `q()` helper (`[payer].[plan]`);
   5. pre-load checks for blank primary keys and over-length text; `create` reminds about `--rebuild`.
+- v1.2 (2026-11-29): fixes from the first script review -
+  1. startup check: every relationship must reference itself or a dataset with a lower `load_order`
+     (clear error);
+  2. the pre-load length check and payer insert parameter sizes use the column's FINAL DDL type
+     (`final_length`), so foreign key columns are checked against the referenced column's length.
+  No DDL change: tables, types and foreign keys stay the same; no rebuild or reload needed.

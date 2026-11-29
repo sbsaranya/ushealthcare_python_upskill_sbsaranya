@@ -1,6 +1,6 @@
 """SQL Server raw loader for the us-healthcare-de project (config-driven).
 
-Skill version: v1.1 (see .claude/skills/sqlserver-raw-loader/SKILL.md, Change log).
+Skill version: v1.2 (see .claude/skills/sqlserver-raw-loader/SKILL.md, Change log).
 
 Generates DDL for every dataset in config/datasets.yaml (staging, typed payer tables,
 keys, foreign keys, load log), creates the tables, loads the raw CSV files in dependency
@@ -194,6 +194,13 @@ def load_settings(config_path: Path = DEFAULT_CONFIG) -> tuple:
             rules=build_rules(cfg, name, ds), csv_path=csv_path, schema_path=schema_path,
         ))
     by_name = {d.name: d for d in datasets}
+    for d in datasets:                       # a relationship may only point at itself or an earlier load_order
+        for rel in d.rels:
+            target = by_name[rel["ref_dataset"]]
+            if target.name != d.name and target.order >= d.order:
+                raise LoaderError(f"{d.name}.{rel['column']} references {target.name} (load_order {target.order}), "
+                                  f"which loads after {d.name} (load_order {d.order}). "
+                                  f"Give the referenced dataset a lower load_order.")
     for d in datasets:                       # referenced column must be a PK or unique key
         for rel in d.rels:
             target = by_name[rel["ref_dataset"]]
@@ -260,6 +267,12 @@ def prepare_types(datasets: list) -> None:
     by_name = {d.name: d for d in datasets}
     for ds in datasets:
         ds.types = {c["name"]: resolved_type(ds, c["name"], by_name) for c in ds.columns}
+
+
+def final_length(ds: Dataset, column: str):
+    """NVARCHAR length of a column's FINAL SQL type (the type written in the DDL); None if not text."""
+    match = re.fullmatch(r"NVARCHAR\((\d+)\)", ds.types[column])
+    return int(match.group(1)) if match else None
 
 
 def column_ddl(col: dict, ds: Dataset) -> str:
@@ -433,9 +446,10 @@ def read_dataset(ds: Dataset) -> Prepared:
                     raise LoaderError(f"{ds.name}: row {rownum} has a blank primary key value in column {col['name']}")
                 typed.append(None)
                 continue
-            if col["type"] == "string" and len(text) > ds.lengths[col["name"]]:
+            limit = final_length(ds, col["name"])
+            if limit is not None and len(text) > limit:
                 raise LoaderError(f"{ds.name}: row {rownum} column {col['name']} is {len(text)} characters, "
-                                  f"longer than NVARCHAR({ds.lengths[col['name']]})")
+                                  f"longer than NVARCHAR({limit})")
             try:
                 typed.append(cast_value(text, col["type"]))
             except ValueError:
@@ -482,7 +496,7 @@ def insert_rows(cur, table: str, ds: Dataset, rows: list, typed: bool, run_id: s
     sizes = []
     for c in ds.columns:
         if not typed or c["type"] == "string":
-            sizes.append((pyodbc.SQL_WVARCHAR, ds.lengths[c["name"]] if typed else 4000, 0))
+            sizes.append((pyodbc.SQL_WVARCHAR, final_length(ds, c["name"]) if typed else 4000, 0))
         elif c["type"] == "date":
             sizes.append((pyodbc.SQL_TYPE_DATE, 0, 0))
         elif c["type"] == "integer":
