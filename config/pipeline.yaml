@@ -1,0 +1,11 @@
+# pipeline.yaml - paths and Spark settings for the lake layers (Bronze, Silver, Gold).
+# Local paths are project-relative. Moving to AWS later = change the roots to s3:// paths.
+version: 1
+paths:
+  export_root: data/export/payer        # written by sqlserver_exporter.py
+  lake_root: data/lake                  # bronze/, silver/, gold/, _control/ live under here
+spark:
+  master: "local[*]"                    # ignored when a Spark session already exists (e.g. AWS Glue)
+  app_name_prefix: us-healthcare-de
+  shuffle_partitions: 4                 # small data: keep tasks few
+  session_time_zone: UTC
