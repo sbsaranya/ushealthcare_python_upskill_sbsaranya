@@ -1,12 +1,12 @@
 {
   "dataset": "subscriber",
-  "config_version": 3,
+  "config_version": 4.1,
   "source_file": "data/raw/json/raw_subscriber.json",
   "format": "json",
   "json_layout": "json_lines",
   "row_count": 11,
   "column_count": 12,
-  "run_timestamp": "2026-11-28T20:10:00",
+  "run_timestamp": "2026-11-28T21:20:05",
   "columns": [
     {
       "name": "SUBSCRIBER_ID",

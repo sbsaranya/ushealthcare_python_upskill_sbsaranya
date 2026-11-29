@@ -1,12 +1,12 @@
 {
   "dataset": "plan",
-  "config_version": 3,
+  "config_version": 4.1,
   "source_file": "data/raw/csv/raw_plan.csv",
   "format": "csv",
   "json_layout": null,
   "row_count": 6,
   "column_count": 27,
-  "run_timestamp": "2026-11-28T20:10:00",
+  "run_timestamp": "2026-11-28T21:20:05",
   "columns": [
     {
       "name": "BENEFIT_PLAN_ID",

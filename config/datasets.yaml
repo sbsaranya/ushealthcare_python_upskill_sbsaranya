@@ -7,7 +7,8 @@
 # side of header_map), except header_map's own keys (raw file headers).
 # =====================================================================
 
-version: 3
+version: 4.1                       # v4: primary_key / unique_keys added for the SQL Server loader
+                                   # v4.1: 7 more relationships (member_enrollment, coverage_transaction)
 
 # ---------------------------------------------------------------------
 # Defaults - apply to every dataset, including files not listed below
@@ -42,6 +43,7 @@ datasets:
     file_stem: raw_account          # matches raw_account.csv and raw_account.json
     load_order: 1
     depends_on: []                  # root of the chain
+    primary_key: [ACCOUNT_HCC_ID]
 
     # Raw business header -> standardized UPPER_SNAKE name
     header_map:
@@ -108,6 +110,7 @@ datasets:
     file_stem: raw_product          # matches raw_product.csv and raw_product.json
     load_order: 2
     depends_on: []                  # reference data; no parent
+    primary_key: [PRODUCT_ID]
 
     header_map:
       "Product ID": PRODUCT_ID
@@ -152,6 +155,7 @@ datasets:
     file_stem: raw_plan             # matches raw_plan.csv and raw_plan.json
     load_order: 3
     depends_on: [product]           # every plan belongs to a product
+    primary_key: [BENEFIT_PLAN_ID]
 
     header_map:
       "Benefit Plan ID": BENEFIT_PLAN_ID
@@ -219,6 +223,9 @@ datasets:
     file_stem: raw_account_plan     # matches raw_account_plan.csv and raw_account_plan.json
     load_order: 4
     depends_on: [account, plan]
+    primary_key: [PLAN_SELECTION_ID]
+    unique_keys:
+      - [ACCOUNT_HCC_ID, BENEFIT_PLAN_ID, EFFECTIVE_DATE]
 
     header_map:
       "Plan Selection ID": PLAN_SELECTION_ID
@@ -268,6 +275,7 @@ datasets:
     file_stem: raw_subscriber       # matches raw_subscriber.csv and raw_subscriber.json
     load_order: 5
     depends_on: []                  # account link lives in member_enrollment
+    primary_key: [SUBSCRIBER_ID]
 
     header_map:
       "Subscriber ID": SUBSCRIBER_ID
@@ -308,6 +316,7 @@ datasets:
     file_stem: raw_member
     load_order: 6
     depends_on: [subscriber]
+    primary_key: [MEMBER_ID]
 
     header_map:
       "Member ID": MEMBER_ID
@@ -343,6 +352,7 @@ datasets:
     file_stem: raw_member_enrollment
     load_order: 7
     depends_on: [member, account_plan]
+    primary_key: [ENROLLMENT_ID]
 
     header_map:
       "Enrollment ID": ENROLLMENT_ID
@@ -392,12 +402,17 @@ datasets:
         references: account.ACCOUNT_HCC_ID
       - column: BENEFIT_PLAN_ID
         references: plan.BENEFIT_PLAN_ID
+      - column: SUBSCRIBER_ID           # v4.1
+        references: subscriber.SUBSCRIBER_ID
+      - column: TOP_ACCOUNT_HCC_ID      # v4.1 - that it is the PARENT of ACCOUNT_HCC_ID is a Silver check
+        references: account.ACCOUNT_HCC_ID
 
   transaction_code:
     description: Reference list of coverage transaction codes and their X12 834 maintenance types
     file_stem: raw_transaction_code
     load_order: 8
     depends_on: []                  # reference data
+    primary_key: [TRANSACTION_CODE]
 
     header_map:
       "Code": TRANSACTION_CODE
@@ -424,6 +439,7 @@ datasets:
     file_stem: raw_coverage_transaction
     load_order: 9
     depends_on: [member_enrollment, transaction_code]
+    primary_key: [TRANSACTION_ID]
 
     header_map:
       "Transaction ID": TRANSACTION_ID
@@ -475,3 +491,13 @@ datasets:
         references: transaction_code.TRANSACTION_CODE
       - column: MEMBER_ID
         references: member.MEMBER_ID
+      - column: SUBSCRIBER_ID           # v4.1
+        references: subscriber.SUBSCRIBER_ID
+      - column: ACCOUNT_HCC_ID          # v4.1 - matching the enrollment's account is a Silver check
+        references: account.ACCOUNT_HCC_ID
+      - column: PREVIOUS_ACCOUNT_HCC_ID # v4.1 - blank except on account transfers (NULL is not checked)
+        references: account.ACCOUNT_HCC_ID
+      - column: BENEFIT_PLAN_ID         # v4.1 - matching the enrollment's plan is a Silver check
+        references: plan.BENEFIT_PLAN_ID
+      - column: PREVIOUS_BENEFIT_PLAN_ID # v4.1 - blank except on plan changes (NULL is not checked)
+        references: plan.BENEFIT_PLAN_ID

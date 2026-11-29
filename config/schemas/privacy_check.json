@@ -1,6 +1,6 @@
 {
-  "run_timestamp": "2026-11-28T20:10:01",
-  "config_version": 3,
+  "run_timestamp": "2026-11-28T21:20:05",
+  "config_version": 4.1,
   "status": "PASS",
   "files_scanned": [
     "config/schemas/raw_account_csv_schema.json",

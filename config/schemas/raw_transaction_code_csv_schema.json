@@ -1,12 +1,12 @@
 {
   "dataset": "transaction_code",
-  "config_version": 3,
+  "config_version": 4.1,
   "source_file": "data/raw/csv/raw_transaction_code.csv",
   "format": "csv",
   "json_layout": null,
   "row_count": 6,
   "column_count": 4,
-  "run_timestamp": "2026-11-28T20:10:01",
+  "run_timestamp": "2026-11-28T21:20:05",
   "columns": [
     {
       "name": "TRANSACTION_CODE",
