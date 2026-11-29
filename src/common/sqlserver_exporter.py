@@ -22,7 +22,6 @@ import shutil
 import sys
 import uuid
 from datetime import datetime
-from decimal import Decimal  # noqa: F401  (documented: decimals stay exact, never float)
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -65,7 +64,7 @@ def setup_logging() -> None:
 def load_settings() -> tuple:
     """Read config/datasets.yaml. Returns (datasets in load_order, config version).
 
-    Each dataset is a dict: name, order, pk (list), sensitive (set of column names).
+    Each dataset is a dict: name, order, pk (list), sensitive (set of column names), visible (mask rule).
     """
     cfg = load_config(DEFAULT_CONFIG)
     valid = validate_config(cfg)
@@ -75,8 +74,9 @@ def load_settings() -> tuple:
     for name, ds in sorted(valid.items(), key=lambda kv: kv[1].get("load_order", 9999)):
         if not ds.get("primary_key"):
             raise LoaderError(f"dataset '{name}' has no primary_key in config/datasets.yaml")
+        rules = build_rules(cfg, name, ds)
         datasets.append({"name": name, "order": ds.get("load_order", 9999), "pk": list(ds["primary_key"]),
-                         "sensitive": set(build_rules(cfg, name, ds).sensitive)})
+                         "sensitive": set(rules.sensitive), "visible": rules.visible})
     return datasets, cfg.get("version")
 
 
@@ -150,7 +150,7 @@ def arrow_type(table: str, col: dict) -> pa.DataType:
     if t in ("decimal", "numeric"):
         return pa.decimal128(col["precision"], col["scale"])
     if t == "datetime2" and col["scale"] == 0:
-        return pa.timestamp("s")
+        return pa.timestamp("ms")   # Parquet has no seconds unit; ms keeps the value exact
     raise LoaderError(f"{table}.{col['name']}: unsupported SQL type {sql_type_text(col)}")
 
 
@@ -177,7 +177,7 @@ def read_table(cur, ds: dict, run_id: str) -> tuple:
         for r in rows:
             text = "" if r[i] is None else str(r[i])
             if len(text) >= MIN_SENSITIVE_LEN:
-                _SENSITIVE[text] = mask(text, 2)
+                _SENSITIVE[text] = mask(text, ds["visible"])
 
     arrays = []
     for i, (col, typ) in enumerate(zip(cols, types)):
@@ -223,6 +223,33 @@ def write_manifest(manifest: dict, date_text: str) -> None:
     log.info("Manifest written: %s", rel_path(final))
 
 
+def swap_into_place(names: list, tmp_dir, date_text: str, run_id: str) -> None:
+    """Two-phase swap: rename old folders aside, move new files in; restore everything on failure."""
+    renamed, created = [], []
+    try:
+        for name in names:                                  # phase a: old export aside (not deleted yet)
+            target = EXPORT_DIR / name / f"export_date={date_text}"
+            if target.exists():
+                old = EXPORT_DIR / name / f"_old_export_date={date_text}_{run_id}"
+                target.rename(old)
+                renamed.append((target, old))
+        for name in names:                                  # phase b: new files in
+            target = EXPORT_DIR / name / f"export_date={date_text}"
+            target.mkdir(parents=True)
+            created.append(target)
+            shutil.move(str(tmp_dir / name / f"{name}.parquet"), str(target / f"{name}.parquet"))
+    except OSError as exc:
+        for target in created:                              # phase c: roll back
+            shutil.rmtree(target, ignore_errors=True)
+        for target, old in renamed:
+            try:
+                old.rename(target)
+            except OSError:
+                log.error("Could not restore %s from %s; restore it by hand.", rel_path(target), rel_path(old))
+        raise LoaderError(f"Export not applied: {name} is locked or in use. Close any program using the "
+                          f"files and run the export again. ({type(exc).__name__})") from None
+
+
 def export_all(datasets: list, version, only=None) -> int:
     """Export all datasets (or one) to Parquet, all or nothing, then write the manifest."""
     targets = [d for d in datasets if only is None or d["name"] == only]
@@ -257,20 +284,18 @@ def export_all(datasets: list, version, only=None) -> int:
             path.parent.mkdir(parents=True)
             pq.write_table(table, path, compression="snappy")
             final_rel = rel_path(EXPORT_DIR / name / f"export_date={date_text}" / f"{name}.parquet")
+            written = pq.read_schema(path)                  # describe the file AS WRITTEN, not the in-memory table
             entries[name] = {
-                "file": final_rel, "rows": table.num_rows, "bytes": path.stat().st_size, "sha256": sha256_of(path),
+                "file": final_rel, "rows": pq.read_metadata(path).num_rows, "bytes": path.stat().st_size,
+                "sha256": sha256_of(path),
                 "columns": [{"name": c["name"], "sql_type": sql_type_text(c),
-                             "parquet_type": str(table.schema.field(i).type), "nullable": c["nullable"]}
-                            for i, c in enumerate(cols)],
+                             "parquet_type": str(written.field(c["name"]).type),
+                             "nullable": written.field(c["name"]).nullable}
+                            for c in cols],
             }
-            log.info("%-22s read %d rows, %d columns", name, table.num_rows, len(cols))
+            log.info("%-22s read %d rows, %d columns", name, entries[name]["rows"], len(cols))
 
-        for name in entries:                                # every dataset succeeded: move into place
-            target = EXPORT_DIR / name / f"export_date={date_text}"
-            if target.exists():
-                shutil.rmtree(target)
-            target.mkdir(parents=True)
-            shutil.move(str(tmp_dir / name / f"{name}.parquet"), str(target / f"{name}.parquet"))
+        swap_into_place(list(entries), tmp_dir, date_text, export_run_id)
 
         datasets_entry = dict(existing["datasets"]) if existing else {}
         datasets_entry.update(entries)
@@ -281,6 +306,10 @@ def export_all(datasets: list, version, only=None) -> int:
             "datasets": dict(sorted(datasets_entry.items(), key=lambda kv: next(
                 (d["order"] for d in datasets if d["name"] == kv[0]), 9999))),
         }, date_text)
+        for name in entries:                                # manifest is written: old files can go
+            old = EXPORT_DIR / name / f"_old_export_date={date_text}_{export_run_id}"
+            if old.exists():
+                shutil.rmtree(old, ignore_errors=True)
     finally:
         conn.close()
         if tmp_dir.exists():
@@ -295,6 +324,20 @@ def export_all(datasets: list, version, only=None) -> int:
 # --------------------------------------------------------------------------- #
 # Verify
 # --------------------------------------------------------------------------- #
+def warn_incomplete_and_leftovers(manifest: dict) -> None:
+    """WARN about configured datasets missing from the manifest and leftover _tmp_/_old_ folders (never deletes)."""
+    try:
+        configured = [d["name"] for d in load_settings()[0]]
+        missing = [n for n in configured if n not in manifest["datasets"]]
+        if missing:
+            log.warning("manifest is incomplete for Bronze: missing %s; run a full export", ", ".join(missing))
+    except LoaderError as exc:
+        log.warning("cannot check manifest completeness: %s", exc)
+    if EXPORT_DIR.exists():
+        for p in sorted(EXPORT_DIR.glob("_tmp_*")) + sorted(EXPORT_DIR.glob("*/_old_export_date=*")):
+            log.warning("leftover from an interrupted run: %s", rel_path(p))
+
+
 def verify(date_text: str) -> int:
     """Check every dataset in the manifest of `date_text` against its file and SQL Server."""
     path = manifest_path(date_text)
@@ -302,6 +345,7 @@ def verify(date_text: str) -> int:
         raise LoaderError(f"No manifest for {date_text}: {rel_path(path)}. Run the export first.")
     manifest = json.loads(path.read_text(encoding="utf-8"))
     run_id = manifest["source_load_run_id"]
+    warn_incomplete_and_leftovers(manifest)
     all_ok = True
     conn = connect(autocommit=True)
     try:

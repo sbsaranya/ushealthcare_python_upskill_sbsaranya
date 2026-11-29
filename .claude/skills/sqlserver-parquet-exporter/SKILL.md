@@ -100,13 +100,16 @@ Use a connection with `autocommit = True` and no explicit transaction.
 | `int` | `pa.int32()` |
 | `bigint` | `pa.int64()` |
 | `decimal(p,s)`, `numeric(p,s)` | `pa.decimal128(p, s)` with the table's own precision and scale |
-| `datetime2(0)` | `pa.timestamp("s")` |
+| `datetime2(0)` | `pa.timestamp("ms")` (Parquet has no seconds unit; ms keeps the value exact) |
 | anything else | stop with a clear error naming the table, column and type |
 
 - Never convert decimals to float. Amounts and percentages must stay exact.
 - Field nullability in the Parquet schema follows `is_nullable` from SQL Server.
 - Keep the column names exactly as in SQL Server (upper case, e.g. `ACCOUNT_HCC_ID`).
 - Include the audit columns `LOAD_RUN_ID`, `LOAD_TS`, `SOURCE_FILE` (lineage for Bronze).
+- Only use pyarrow types that Parquet stores unchanged. Parquet can silently change a type on write
+  (for example `timestamp("s")` is stored as `timestamp("ms")`), so the manifest must describe the file
+  AS WRITTEN, never the in-memory table (see Manifest).
 
 ### Reading a table
 - `SELECT <every column, bracketed with q()> FROM <tbl("payer", dataset)> ORDER BY <primary key columns>`.
@@ -120,13 +123,24 @@ Use a connection with `autocommit = True` and no explicit transaction.
 1. Today's local date is the `export_date` (`YYYY-MM-DD`).
 2. Write every file first into a temporary folder `data/export/payer/_tmp_<export_run_id>/`.
    `pq.write_table(table, path, compression="snappy")`.
-3. Only if every dataset succeeded: for each dataset, delete `data/export/payer/<dataset>/export_date=<date>/`
-   if it exists, then move the new file into it. Re-running on the same day replaces that day's files.
-4. If anything fails: delete the temporary folder, leave every earlier export untouched, exit 1.
+3. Only if every dataset succeeded, swap the folders in two phases so a failure part-way cannot leave a
+   mix of old and new files:
+   a. for each dataset, RENAME an existing `data/export/payer/<dataset>/export_date=<date>/` to
+      `data/export/payer/<dataset>/_old_export_date=<date>_<export_run_id>/` (do not delete it yet);
+   b. move each new file into a fresh `export_date=<date>/` folder;
+   c. if any rename or move fails (for example a file locked by a viewer, OneDrive or antivirus on
+      Windows): remove the new folders already created, rename every `_old_...` folder back, log
+      "Export not applied: <dataset> is locked or in use. Close any program using the files and run
+      the export again.", and exit 1. The previous export and its manifest stay exactly as they were;
+   d. only after every move succeeded: write the manifest, then delete the `_old_...` folders.
+   Re-running on the same day replaces that day's files.
+4. If anything fails before step 3: delete the temporary folder, leave every earlier export untouched, exit 1.
 5. Never write outside `data/export/payer/`.
 
 ### Manifest `data/export/payer/_manifests/manifest_<date>.json`
-Written last, after the files are in place:
+Written last, after the files are in place. Each dataset's `columns[].parquet_type` and `nullable` are
+read back from the WRITTEN file (`pq.read_schema(<file>)`), not taken from the in-memory table, so the
+manifest always matches what Bronze will read. `rows` comes from `pq.read_metadata(<file>).num_rows`.
 ```json
 {
   "export_run_id": "<uuid>",
@@ -141,7 +155,8 @@ Written last, after the files are in place:
       "rows": 6,
       "bytes": 8123,
       "sha256": "<hex>",
-      "columns": [{"name": "BENEFIT_PLAN_ID", "sql_type": "NVARCHAR(50)", "parquet_type": "string", "nullable": false}]
+      "columns": [{"name": "BENEFIT_PLAN_ID", "sql_type": "NVARCHAR(50)", "parquet_type": "string", "nullable": false},
+                  {"name": "LOAD_TS", "sql_type": "DATETIME2(0)", "parquet_type": "timestamp[ms]", "nullable": false}]
     }
   }
 }
@@ -159,6 +174,11 @@ For the requested date (default today), read the manifest and, for every dataset
 - SQL Server `SELECT COUNT(*)` = manifest `rows`, ONLY if the table's current `LOAD_RUN_ID` still equals
   `source_load_run_id`. If the table has been reloaded since, log a WARNING ("source reloaded since
   export; SQL count not compared") instead of failing.
+- Completeness: read `config/datasets.yaml` and list every configured dataset that is NOT in the manifest.
+  Log a WARNING naming them ("manifest is incomplete for Bronze: missing <names>; run a full export").
+  This is a warning, not a failure, because `export --dataset` legitimately produces a partial manifest.
+- Leftovers: log a WARNING for any `_tmp_*` folder in `data/export/payer/` or `_old_export_date=*` folder
+  under a dataset (a run was interrupted); never delete them in `verify`.
 One line per dataset: `PASS`/`FAIL`, rows, file size. End with `VERIFY: PASS` only if every check passed;
 otherwise `VERIFY: FAIL` and exit code 1.
 
@@ -168,6 +188,8 @@ otherwise `VERIFY: FAIL` and exit code 1.
 - Masking applies to every OUTPUT of the script: console, log file, manifest. Never print, log or put
   in the manifest any row value. Messages may name dataset, column, row number and type only.
 - Attach `ScrubFilter` to both log handlers; pass every exception text through `scrub` before logging.
+- Mask registered sensitive values with the dataset's own masking rule (`build_rules(...).visible`),
+  the same as the loader, never a hard-coded number of visible characters.
 - Never print a DataFrame, an arrow table, a row or a sample of values, not even for debugging.
 
 ### Paths, logging and code standards
@@ -198,6 +220,8 @@ python src/common/sqlserver_exporter.py verify
 - Never leave a half-written export: temporary folder first, move into place only on full success.
 - Never print, log or put in the manifest any data value; never print connection details.
 - Never write outside `data/export/payer/` and `config/logs/`.
+- Never describe a Parquet type in the manifest from the in-memory table; read it back from the file.
+- Never delete the previous export's folder before every new file is in place.
 - Never edit datasets.yaml, schema_reader.py, sqlserver_loader.py, db_config.py or .env unless asked.
 
 ## Change log
@@ -205,3 +229,12 @@ python src/common/sqlserver_exporter.py verify
   schema from sys.columns, decimals exact), Hive-style `export_date=` folders, all-or-nothing write via
   a temporary folder, manifest with row counts, schema and sha256, safe-to-export check against
   etl.load_log, verify against manifest and SQL Server. Requires sqlserver-raw-loader v1.2.
+- v1.1 (2026-11-29): fixes from the first run and review -
+  1. `datetime2(0)` -> `timestamp("ms")`; manifest types, nullability and rows are read back from the
+     written file (v1 failed verify on every dataset: Parquet stored timestamp[s] as timestamp[ms]);
+  2. two-phase folder swap with rollback (rename old aside, move new in, restore on failure, delete old
+     only after the manifest is written);
+  3. verify warns about configured datasets missing from the manifest and about leftover
+     `_tmp_*` / `_old_export_date=*` folders;
+  4. masking uses the dataset's `visible` rule; remove unused imports.
+  No change to SQL Server, the folder layout or the manifest location.
