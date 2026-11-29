@@ -36,6 +36,10 @@ class DateError(Exception):
     """A problem specific to one export date (files, manifest, schema). Other dates may still run."""
 
 
+class WriteError(Exception):
+    """A failure while writing Bronze (Phase 2). The date fails and the whole run stops."""
+
+
 # --------------------------------------------------------------------------- #
 # Helpers
 # --------------------------------------------------------------------------- #
@@ -284,7 +288,7 @@ def ingest_date(spark, settings: dict, date_text: str, manifest: dict, run_id: s
         except Exception as exc:
             result[name]["status"] = "FAILED"
             log.debug("Spark failure in %s %s", name, date_text, exc_info=True)
-            raise DateError(f"{name}: write failed: {short_error(exc)}") from None
+            raise WriteError(f"{name}: write failed: {short_error(exc)}") from None
         result[name].update(rows=rows, status="SUCCESS")
         log.info("%s %s: %d rows -> %s", name, date_text, rows, rel_path(target))
     return result
@@ -309,7 +313,7 @@ def run_ingest(settings: dict, only_date=None) -> int:
         log.info("Bronze is up to date")
         return 0
     run_id = str(uuid.uuid4())
-    ingest_ts = datetime.now(timezone.utc).replace(microsecond=0, tzinfo=None)
+    ingest_ts = datetime.now(timezone.utc).replace(microsecond=0)   # UTC-aware: a naive value would be read as local time
     log.info("Ingest run %s: %d date(s): %s", run_id, len(todo), ", ".join(d for d, _ in todo))
     spark = get_spark("bronze", settings["pipeline"])
     dates, failed = [], False
@@ -329,8 +333,11 @@ def run_ingest(settings: dict, only_date=None) -> int:
                 failed = True
                 entry["reason"] = str(exc)[:MAX_MSG * 2]
                 log.error("%s: FAILED - %s", date_text, entry["reason"])
-                if "write failed" in entry["reason"]:       # write failure: stop the whole run
-                    break
+            except WriteError as exc:                       # write failure: stop the whole run
+                failed = True
+                entry["reason"] = str(exc)[:MAX_MSG * 2]
+                log.error("%s: FAILED - %s", date_text, entry["reason"])
+                break
     except Exception as exc:                                # not specific to one date: stop
         failed = True
         log.debug("Unexpected failure", exc_info=True)

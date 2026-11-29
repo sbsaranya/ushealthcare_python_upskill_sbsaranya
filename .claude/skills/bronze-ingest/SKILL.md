@@ -123,11 +123,16 @@ For each dataset in `load_order`:
    | Column | Type | Value |
    |---|---|---|
    | `ingest_run_id` | string | one UUID for the whole run |
-   | `ingest_ts` | timestamp | one UTC timestamp for the whole run (taken once at start) |
+   | `ingest_ts` | timestamp | one UTC timestamp for the whole run (taken once at start) - see the time-zone rule below |
    | `export_run_id` | string | from the manifest |
    | `source_path` | string | project-relative path of the source file (forward slashes) |
    | `export_date` | date | the export date - the partition column, always last |
 
+   **Time-zone rule for `ingest_ts`:** take it once as a TIMEZONE-AWARE value,
+   `datetime.now(timezone.utc).replace(microsecond=0)`, and pass that aware value to `F.lit(...)`.
+   Never strip `tzinfo`: PySpark treats a naive datetime as the machine's LOCAL time, so on a
+   machine in India (UTC+05:30) a naive UTC value is stored 5 h 30 min too early.
+   The control log and the file name use the same aware value, formatted with a trailing `Z`.
 3. Write: `df.write.mode("overwrite").partitionBy("export_date").parquet(<lake_root>/bronze/<dataset>)`.
    With `partitionOverwriteMode=dynamic` this replaces ONLY that date's partition; other dates are untouched.
 4. Log `"<dataset> <date>: <n> rows -> <project-relative bronze path>"` (count from the DataFrame
@@ -136,6 +141,9 @@ For each dataset in `load_order`:
 
 If a dataset fails in Phase 2, stop the date, mark it `FAILED` in the control log (datasets already
 written stay; a rerun of that date replaces them), and exit 1.
+Use two exception classes, never message text, to tell failures apart: `DateError` for problems found
+in Phase 1 (that date fails, the run continues with the next date) and `WriteError` for a failure in
+Phase 2 (the date fails and the whole run stops).
 
 ### Control log `<lake_root>/_control/bronze_ingest_log/`
 One JSON file per run, named `<ingest_ts as YYYYMMDDTHHMMSSZ>_<ingest_run_id>.json` (never appended -
@@ -203,9 +211,16 @@ python src/bronze/bronze_ingest.py verify
 - Never overwrite the whole Bronze table: only the date partition being ingested (dynamic overwrite).
 - Never print, collect or show data rows; log only counts, schemas and paths.
 - Never hard-code paths: they come from `config/pipeline.yaml`.
+- Never pass a naive (time-zone-less) datetime to Spark; always a UTC-aware one.
+- Never decide behaviour by searching an error message's text; use exception classes.
 
 ## Change log
 - v1 (2026-11-29): first version - shared get_spark(), pipeline.yaml paths, manifest-validated ingest of
   each export date into Parquet partitioned by export_date (dynamic overwrite), lineage columns,
   schema-change check (new columns warn, removed/changed stop), per-run JSON control log, verify.
   Requires sqlserver-parquet-exporter v1.1.
+- v1.1 (2026-11-29): fixes from the code review before the first run -
+  1. `ingest_ts` passed to Spark as a UTC-aware datetime (a naive value was stored as local time:
+     5 h 30 min early on an India-time machine; confirmed with PySpark 4);
+  2. `WriteError` class for Phase 2 failures instead of matching "write failed" in the message text.
+  No change to paths, partitions, columns or the control log format.
