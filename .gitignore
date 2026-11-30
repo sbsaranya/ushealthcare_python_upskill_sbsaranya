@@ -1,7 +1,7 @@
 # ---- us-healthcare-de project rules ----
 # Secrets and environment
 .env
-.venv/
+.venv*/
 __pycache__/
 *.pyc
 
@@ -16,3 +16,8 @@ logs/
 # Local editor / Claude Code settings
 .vscode/
 .claude/settings.local.json
+# Local Spark/Iceberg jars (binaries, not committed)
+jars/
+
+# Spark's default local warehouse folder (created automatically)
+spark-warehouse/
