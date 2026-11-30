@@ -1,0 +1,239 @@
+# =====================================================================
+# silver_rules.yaml - rules for the Silver layer (src/silver/, silver-transform skill)
+# Location: config/silver_rules.yaml
+#
+# Order of work per Bronze snapshot: CLEAN -> DEDUPLICATE -> VALIDATE -> SCD2 MERGE (Iceberg).
+# Column names are the standardized UPPER_SNAKE names from config/datasets.yaml.
+# Sensitive columns are NOT repeated here: they come from datasets.yaml (defaults + per dataset).
+# Changing a value here changes behaviour; no script change needed.
+# =====================================================================
+
+version: 1                              # v1 (2026-11-30): first version, built from the Bronze code values of 2026-11-29
+
+# ---------------------------------------------------------------------
+# 1. Run settings
+# ---------------------------------------------------------------------
+settings:
+  as_of_date: export_date               # "today" for status rules = the snapshot's export_date (re-runs give the same answer)
+  as_of_date_override: null             # e.g. 2026-11-29 to force a date; null = use export_date
+  open_end_date: 9999-12-31             # valid_to of the current SCD2 version; also used for open TERMINATION_DATE in span logic
+  delete_threshold_pct: 10              # more than 10% of a dataset's current keys missing from a snapshot -> stop the run
+  rejected_table_suffix: _rejected      # lake.silver.<dataset>_rejected
+
+# ---------------------------------------------------------------------
+# 2. CLEAN - applied to every dataset before anything else
+#    Every changed value is written to lake.silver._clean_log
+#    (for sensitive columns: column + rule only, never the values)
+# ---------------------------------------------------------------------
+clean:
+  trim_text: true                       # leading/trailing spaces removed from every string column
+  empty_to_null: true                   # "" and whitespace-only -> NULL
+  null_tokens: ["NULL", "N/A", "NA", "n/a"]   # whole-value tokens that mean NULL (exact match after trim)
+  null_token_exempt_columns: [FILING_STATE_CODE]   # "N/A (not state-filed)" is handled in derive, not here
+
+  # Value maps: source spelling (case-insensitive after trim) -> standard value.
+  # A value that maps to nothing is kept as it is; VALIDATE then decides (domain rules below).
+  value_maps:
+    yes_no:                             # every *_FLAG column and RETRO_FLAG
+      columns: [SEPARATE_BILL_FLAG, REFERRAL_REQUIRED_FLAG, HSA_ELIGIBLE_FLAG, DEFAULT_PLAN_FLAG, RETRO_FLAG]
+      map: {"y": Y, "yes": Y, "1": Y, "true": Y, "n": N, "no": N, "0": N, "false": N}
+
+    gender:                             # X12 834 DMG03 uses F / M / U
+      columns: [GENDER_CODE]
+      map: {"m": M, "male": M, "f": F, "female": F, "u": U, "unknown": U}
+
+    relationship:                       # X12 834 INS02: 18 = self, 01 = spouse, 19 = child
+      columns: [RELATIONSHIP]
+      map: {"subscriber": Subscriber, "self": Subscriber, "employee": Subscriber, "ee": Subscriber, "18": Subscriber,
+            "spouse": Spouse, "01": Spouse,
+            "child": Child, "dependent child": Child, "son": Child, "daughter": Child, "19": Child}
+
+    coverage_tier:                      # X12 834 HD05 coverage level: EMP, ESP, ECH, FAM
+      columns: [COVERAGE_TIER, PREVIOUS_COVERAGE_TIER]
+      map: {"ee": EE, "employee only": EE, "emp": EE,
+            "ee+spouse": EE+Spouse, "ee + spouse": EE+Spouse, "esp": EE+Spouse,
+            "ee+child(ren)": EE+Child(ren), "ee+children": EE+Child(ren), "ee+child": EE+Child(ren), "ech": EE+Child(ren),
+            "family": Family, "fam": Family,
+            "retiree": Retiree, "retiree+spouse": Retiree+Spouse}
+
+    record_status:                      # account, plan, account_plan, member_enrollment statuses
+      columns: [ACCOUNT_STATUS, PLAN_STATUS, PRODUCT_STATUS, SELECTION_STATUS, ENROLLMENT_STATUS]
+      map: {"active": Active, "termed": Termed, "terminated": Termed, "term": Termed, "pending": Pending}
+
+    employment_status:                  # a person's employment, NOT a record status: "Terminated" stays "Terminated"
+      columns: [EMPLOYMENT_STATUS]
+      map: {"active": Active, "terminated": Terminated, "retired": Retired}
+
+    transaction_status:
+      columns: [TRANSACTION_STATUS]
+      map: {"applied": Applied, "future-dated": Future-dated, "future dated": Future-dated}
+
+  upper_case_columns: [STATE_CODE, SITUS_STATE_CODE, FILING_STATE_CODE, TRANSACTION_CODE]
+
+  zip:
+    columns: [ZIP_CODE]
+    rule: "12345-6789 -> ZIP_CODE 12345 + ZIP4_CODE 6789; 9 digits -> 5 + 4; 5 digits kept; anything else kept and flagged ZIP_FORMAT (no padding)"
+
+# ---------------------------------------------------------------------
+# 3. DERIVE - extra columns, one source row -> one Silver row (source column is kept unchanged)
+# ---------------------------------------------------------------------
+derive:
+  account:
+    - {source: INDUSTRY_NAICS, pattern: '^(\d{6})\s*[–-]\s*(.+)$', targets: [NAICS_CODE, NAICS_DESCRIPTION]}
+  product:
+    - {source: FILING_STATE_CODE, when_value: "N/A (not state-filed)", set_null: true, flag: NOT_STATE_FILED_FLAG}
+  transaction_code:
+    - {source: X12_834_MAINTENANCE_TYPE, pattern: '^(\d{3})\s*[–-]\s*(.+)$', targets: [X12_834_MAINT_TYPE_CODE, X12_834_MAINT_TYPE_TEXT]}
+  plan:
+    # "$25.00" -> AMT 25.00, flag N ; "Deductible, then 10%" -> AMT NULL, flag Y, PCT 0.10
+    - {source: PCP_COPAY,        targets: [PCP_COPAY_AMT, PCP_DEDUCTIBLE_FIRST_FLAG, PCP_AFTER_DEDUCTIBLE_PCT]}
+    - {source: SPECIALIST_COPAY, targets: [SPECIALIST_COPAY_AMT, SPECIALIST_DEDUCTIBLE_FIRST_FLAG, SPECIALIST_AFTER_DEDUCTIBLE_PCT]}
+    - {source: ER_COPAY,         targets: [ER_COPAY_AMT, ER_DEDUCTIBLE_FIRST_FLAG, ER_AFTER_DEDUCTIBLE_PCT]}
+  account_plan:
+    - {source: COVERAGE_TIERS_OFFERED, split_on: " / ", target: COVERAGE_TIERS_OFFERED_LIST, type: "array<string>",
+       each_value_map: coverage_tier}
+  all:                                  # added by the pipeline, not from the source
+    - {target: STATUS_DERIVED, rule: "Pending if EFFECTIVE_DATE > as_of; Termed if TERMINATION_DATE < as_of; else Active",
+       datasets: [account, plan, account_plan, member_enrollment]}
+    - {target: RETRO_FLAG_DERIVED, rule: "Y if PROCESSED_DATE > EFFECTIVE_DATE else N", datasets: [coverage_transaction]}
+
+# ---------------------------------------------------------------------
+# 4. Business parameters (payer rules)
+# ---------------------------------------------------------------------
+business:
+  account_types:                        # recognised from ACCOUNT_TYPE (exact text after cleaning)
+    top: "Employer Group (Top Account)"
+    cobra: "Child – COBRA"
+    retiree: "Child – Retiree"
+
+  # Account columns that only the top account carries; children inherit them (NULL on level 2 is correct)
+  inherited_from_top: [FUNDING_TYPE, LINE_OF_BUSINESS, MARKET_SEGMENT, PLAN_YEAR_TYPE, RENEWAL_MONTH,
+                       SITUS_STATE_CODE, INDUSTRY_NAICS, TAX_ID_EIN, BILLING_FREQUENCY, BROKER_NAME, ACCOUNT_MANAGER_NAME]
+  # Account columns that only child accounts carry (NULL on the top account is correct)
+  child_only: [EMPLOYEE_CLASS, WAITING_PERIOD, SEPARATE_BILL_FLAG]
+
+  # Coverage tiers: which dependents must be covered on a date for the subscriber's tier to be right
+  tiers:
+    EE:             {spouse: 0, children: "0"}
+    EE+Spouse:      {spouse: 1, children: "0"}
+    EE+Child(ren):  {spouse: 0, children: "1+"}
+    Family:         {spouse: 1, children: "1+"}   # some plans define Family as EE + any 2+ dependents; change here if so
+    Retiree:        {spouse: 0, children: "0"}
+    Retiree+Spouse: {spouse: 1, children: "0"}
+
+  # ACA dependent coverage: must be available until the child turns 26 (law: through the day before the
+  # 26th birthday). Plans may cover longer. Convention per account; Chidi Okafor's 2027-01-31 = end of month.
+  dependent_age_out:
+    age: 26
+    default_convention: end_of_month    # day_before_birthday | end_of_month | end_of_year
+    by_account: {}                      # e.g. {ACC100318-001: end_of_year}
+
+  # ACA 90-day waiting period (PHS Act 2708): coverage may start no later than day 91 after the employee is
+  # otherwise eligible; an orientation period of up to 1 month may come first. Checked at TWO levels:
+  #   account level - the account's own rule must never produce more than max_days
+  #   member level  - the subscriber's first coverage start should equal what the account rule produces (WARN)
+  waiting_period:
+    max_days: 90
+    count_from: "later of HIRE_DATE and the account EFFECTIVE_DATE"   # existing staff at group onboarding are not new hires
+    skip_account_types: [cobra, retiree]
+    rules:                              # exact WAITING_PERIOD text -> meaning
+      "Date of hire":                  {type: days_after, days: 0}
+      "None":                          {type: days_after, days: 0}
+      "1st of month after 30 days":    {type: first_of_month_on_or_after, days: 30}
+      "1st of month after 60 days":    {type: first_of_month_on_or_after, days: 60}
+      "90 days (ACA max)":             {type: days_after, days: 90}
+      "None (event-based)":            {type: not_applicable}    # COBRA / retiree: coverage follows an event, not a hire
+      "Waived for acquisition":        {type: not_applicable}    # acquired group: staff moved over without a wait
+    # Worst case per rule: 30-day rule <= 60 days, 60-day rule <= 90 days, 90-day rule = 90 days -> all compliant.
+    # An unknown WAITING_PERIOD text -> rule ACC-07 (WARN), member-level check skipped for that account.
+
+  cobra:                                # maximum coverage periods (DOL); used fully after the COBRA enhancement
+    max_months:
+      termination_or_reduced_hours: 18
+      divorce_or_legal_separation: 36
+      death_of_employee: 36
+      loss_of_dependent_child_status: 36
+      employee_medicare_entitlement: 36
+    # Until COBRA_QE_CODE exists, a COBRA enrollment is recognised by its account type (cobra above).
+
+# ---------------------------------------------------------------------
+# 5. VALIDATE - rule catalogue
+#    severity REJECT -> row goes to <dataset>_rejected with the rule id(s); WARN -> row stays, issue in _dq_results;
+#             STOP -> the whole run stops before writing anything
+#    level: row (one row), cross (other dataset), set (several rows of one key/account/member), family (subscriber + dependents)
+#    Keys and links (primary keys, the 21 relationships) come from datasets.yaml, not repeated here.
+# ---------------------------------------------------------------------
+rules:
+  # ---- common to every dataset
+  - {id: GEN-01, dataset: "*", level: row,   severity: REJECT, enabled: true, check: "primary key columns not NULL"}
+  - {id: GEN-02, dataset: "*", level: set,   severity: REJECT, enabled: true, check: "same key twice in one snapshot with different values (DUP_KEY_CONFLICT) - all copies rejected"}
+  - {id: GEN-03, dataset: "*", level: cross, severity: REJECT, enabled: true, check: "every relationship in datasets.yaml resolves to a VALID parent (NULL foreign key allowed only where the column is optional)"}
+  - {id: GEN-04, dataset: "*", level: row,   severity: REJECT, enabled: true, check: "TERMINATION_DATE NULL or >= EFFECTIVE_DATE"}
+  - {id: GEN-05, dataset: "*", level: row,   severity: REJECT, enabled: true, check: "EFFECTIVE_DATE not NULL (datasets that have it)"}
+  - {id: GEN-06, dataset: "*", level: row,   severity: REJECT, enabled: true, check: "value of a logic column is in its standard list (value_maps targets): flags, gender, relationship, tier, statuses"}
+  - {id: GEN-07, dataset: "*", level: row,   severity: WARN,   enabled: true, check: "source status = STATUS_DERIVED for the as-of date"}
+  - {id: GEN-08, dataset: "*", level: set,   severity: STOP,   enabled: true, check: "more than delete_threshold_pct of current keys missing -> run stops before writing (this id is logged)"}
+
+  # ---- account
+  - {id: ACC-01, dataset: account, level: row,   severity: REJECT, enabled: true, check: "ACCOUNT_LEVEL 1 has no PARENT_ACCOUNT_HCC_ID; ACCOUNT_LEVEL 2 has one"}
+  - {id: ACC-02, dataset: account, level: cross, severity: REJECT, enabled: true, check: "parent of a level-2 account is a level-1 account"}
+  - {id: ACC-03, dataset: account, level: row,   severity: REJECT, enabled: true, check: "top account: inherited_from_top columns FUNDING_TYPE, LINE_OF_BUSINESS, MARKET_SEGMENT not NULL"}
+  - {id: ACC-04, dataset: account, level: row,   severity: WARN,   enabled: true, check: "child account: inherited_from_top columns are NULL (a value there would conflict with the parent)"}
+  - {id: ACC-05, dataset: account, level: row,   severity: REJECT, enabled: true, check: "child account: EMPLOYEE_CLASS and WAITING_PERIOD not NULL"}
+  - {id: ACC-06, dataset: account, level: cross, severity: REJECT, enabled: true, check: "child dates within the parent's dates"}
+  - {id: ACC-07, dataset: account, level: row,   severity: WARN,   enabled: true, check: "WAITING_PERIOD text is one of business.waiting_period.rules"}
+  - {id: ACC-08, dataset: account, level: row,   severity: WARN,   enabled: true, check: "ACA: the account's waiting-period rule can never exceed max_days (worst case over a hire on any day)"}
+  - {id: ACC-09, dataset: account, level: row,   severity: WARN,   enabled: true, check: "UNION_CODE present only on 'Child – Union / Bargaining Unit' accounts"}
+
+  # ---- product / plan
+  - {id: PRD-01, dataset: product, level: cross, severity: WARN,   enabled: true, check: "TOTAL_PLAN_COUNT / ACTIVE_PLAN_COUNT = plans in the plan dataset for this product (active as of as_of)"}
+  - {id: PLN-01, dataset: plan,    level: cross, severity: WARN,   enabled: true, check: "PRODUCT_NAME and FUNDING_TYPE equal the product's"}
+  - {id: PLN-02, dataset: plan,    level: row,   severity: REJECT, enabled: true, check: "REPLACED_BY_PLAN_ID only on Termed plans, and not the plan itself"}
+  - {id: PLN-03, dataset: plan,    level: row,   severity: REJECT, enabled: true, check: "DEDUCTIBLE_FAMILY_AMT >= DEDUCTIBLE_INDIVIDUAL_AMT and OOP_MAX_FAMILY_AMT >= OOP_MAX_INDIVIDUAL_AMT; OOP max >= deductible"}
+  - {id: PLN-04, dataset: plan,    level: row,   severity: WARN,   enabled: true, check: "HSA_ELIGIBLE_FLAG = Y only when PLAN_TYPE starts with HDHP"}
+  - {id: PLN-05, dataset: plan,    level: row,   severity: WARN,   enabled: false, check: "HDHP meets IRS minimum deductible / maximum OOP for each plan year (enable only after adding IRS figures, verified per year)"}
+
+  # ---- account_plan
+  - {id: APS-01, dataset: account_plan, level: cross,  severity: REJECT, enabled: true, check: "selection dates within the account's and the plan's dates"}
+  - {id: APS-02, dataset: account_plan, level: cross,  severity: REJECT, enabled: true, check: "TOP_ACCOUNT_HCC_ID is the parent of ACCOUNT_HCC_ID"}
+  - {id: APS-03, dataset: account_plan, level: cross,  severity: WARN,   enabled: true, check: "ACCOUNT_NAME / PLAN_NAME equal the master records"}
+  - {id: APS-04, dataset: account_plan, level: set,    severity: WARN,   enabled: true, check: "exactly one DEFAULT_PLAN_FLAG = Y per account on every date it has an active selection"}
+  - {id: APS-05, dataset: account_plan, level: row,    severity: REJECT, enabled: true, check: "every value in COVERAGE_TIERS_OFFERED_LIST is a known tier"}
+  - {id: APS-06, dataset: account_plan, level: cross,  severity: WARN,   enabled: true, check: "retiree accounts offer only Retiree tiers; other accounts offer no Retiree tiers"}
+
+  # ---- subscriber / member
+  - {id: SUB-01, dataset: subscriber, level: row,    severity: REJECT, enabled: true, check: "DATE_OF_BIRTH not NULL and not in the future; HIRE_DATE not NULL"}
+  - {id: SUB-02, dataset: subscriber, level: cross,  severity: WARN,   enabled: true, check: "DEPENDENT_COUNT = member rows of this subscriber that are not Subscriber (may legitimately differ: uncovered dependents)"}
+  - {id: MEM-01, dataset: member,     level: row,    severity: REJECT, enabled: true, check: "MEMBER_ID = SUBSCRIBER_ID + '_' + MEMBER_SUFFIX"}
+  - {id: MEM-02, dataset: member,     level: set,    severity: REJECT, enabled: true, check: "exactly one Subscriber row (suffix 01) per SUBSCRIBER_ID"}
+  - {id: MEM-03, dataset: member,     level: cross,  severity: WARN,   enabled: true, check: "Subscriber row FIRST_NAME, LAST_NAME, DATE_OF_BIRTH, GENDER_CODE equal the subscriber record (result counts only, never values)"}
+  - {id: MEM-04, dataset: member,     level: set,    severity: WARN,   enabled: true, check: "at most one Spouse per subscriber"}
+
+  # ---- member_enrollment
+  - {id: ENR-01, dataset: member_enrollment, level: cross,  severity: REJECT, enabled: true, check: "dates within the plan selection's dates"}
+  - {id: ENR-02, dataset: member_enrollment, level: cross,  severity: REJECT, enabled: true, check: "ACCOUNT_HCC_ID / BENEFIT_PLAN_ID equal the plan selection's; TOP_ACCOUNT_HCC_ID is the account's parent"}
+  - {id: ENR-03, dataset: member_enrollment, level: cross,  severity: REJECT, enabled: true, check: "SUBSCRIBER_ID and RELATIONSHIP equal the member record"}
+  - {id: ENR-04, dataset: member_enrollment, level: row,    severity: REJECT, enabled: true, check: "COVERAGE_TIER not NULL on Subscriber rows and NULL on dependent rows"}
+  - {id: ENR-05, dataset: member_enrollment, level: set,    severity: REJECT, enabled: true, check: "no overlapping spans for one MEMBER_ID (both rows rejected)"}
+  - {id: ENR-06, dataset: member_enrollment, level: family, severity: REJECT, enabled: true, check: "dependent span within the subscriber's MERGED continuous span (exception: COBRA dependent electing alone - uses COBRA_QE_CODE after the enhancement)"}
+  - {id: ENR-07, dataset: member_enrollment, level: cross,  severity: REJECT, enabled: true, check: "subscriber's tier is offered by the plan selection (COVERAGE_TIERS_OFFERED_LIST)"}
+  - {id: ENR-08, dataset: member_enrollment, level: family, severity: WARN,   enabled: true, check: "tier matches dependents covered (business.tiers), checked at every date a family member's span starts or ends"}
+  - {id: ENR-09, dataset: member_enrollment, level: family, severity: WARN,   enabled: true, check: "ACA waiting period: subscriber's first coverage start in a non-skipped account = date produced by the account's rule"}
+  - {id: ENR-10, dataset: member_enrollment, level: cross,  severity: WARN,   enabled: true, check: "Child: coverage does not run past the age-out date (business.dependent_age_out); open-ended span past age-out as of as_of = missing termination"}
+  - {id: ENR-11, dataset: member_enrollment, level: cross,  severity: WARN,   enabled: true, check: "newborn: a Child whose DATE_OF_BIRTH falls inside the subscriber's coverage starts on the DATE_OF_BIRTH (HIPAA special enrollment)"}
+  - {id: ENR-12, dataset: member_enrollment, level: family, severity: WARN,   enabled: true, check: "COBRA account enrollment: plan was offered to the ORIGINATING active account (the member's previous enrollment) on the qualifying-event date"}
+  - {id: ENR-13, dataset: member_enrollment, level: row,    severity: WARN,   enabled: true, check: "TERM_REASON present exactly when TERMINATION_DATE is present"}
+
+  # ---- coverage_transaction
+  - {id: TXN-01, dataset: coverage_transaction, level: row,   severity: WARN,   enabled: true, check: "RETRO_FLAG = RETRO_FLAG_DERIVED (PROCESSED_DATE > EFFECTIVE_DATE; for T the EFFECTIVE_DATE is the last covered day)"}
+  - {id: TXN-02, dataset: coverage_transaction, level: row,   severity: WARN,   enabled: true, check: "TRANSACTION_STATUS = Future-dated exactly when EFFECTIVE_DATE > as_of, else Applied"}
+  - {id: TXN-03, dataset: coverage_transaction, level: row,   severity: REJECT, enabled: true, check: "PL has PREVIOUS_BENEFIT_PLAN_ID <> BENEFIT_PLAN_ID; TC has PREVIOUS_COVERAGE_TIER <> COVERAGE_TIER; AT has PREVIOUS_ACCOUNT_HCC_ID <> ACCOUNT_HCC_ID"}
+  - {id: TXN-04, dataset: coverage_transaction, level: cross, severity: REJECT, enabled: true, check: "MEMBER_ID, SUBSCRIBER_ID, ACCOUNT_HCC_ID, BENEFIT_PLAN_ID equal the enrollment's"}
+  - {id: TXN-05, dataset: coverage_transaction, level: cross, severity: WARN,   enabled: true, check: "each enrollment span is opened by exactly one non-T transaction with EFFECTIVE_DATE = span start; a T transaction's EFFECTIVE_DATE = the span's TERMINATION_DATE"}
+  - {id: TXN-06, dataset: coverage_transaction, level: cross, severity: WARN,   enabled: true, check: "TRANSACTION_DESCRIPTION equals the transaction_code record"}
+
+# ---------------------------------------------------------------------
+# 6. Known source-data fixes (NOT done by Silver - Silver never rewrites source text)
+# ---------------------------------------------------------------------
+source_fixes_pending:
+  - "member_enrollment.TERM_REASON 'Turns 65 – Medicare eligible' -> 'Medicare entitled' (COBRA enhancement load)"
