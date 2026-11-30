@@ -7,6 +7,7 @@
 3. Writes a tiny made-up DataFrame (no real data) to data/tmp/spark_smoke/ and reads it back.
    Step 3 is the one that needs winutils.exe on Windows.
 """
+import os
 import sys
 from datetime import date
 from pathlib import Path
@@ -17,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PLAN = ROOT / "data" / "export" / "payer" / "plan" / f"export_date={date.today():%Y-%m-%d}" / "plan.parquet"
 OUT = ROOT / "data" / "tmp" / "spark_smoke"
 
+os.environ["PYSPARK_PYTHON"] = sys.executable   # use this project's Python for workers (see iceberg-setup)
 spark = (SparkSession.builder
          .appName("smoke-test")
          .master("local[2]")

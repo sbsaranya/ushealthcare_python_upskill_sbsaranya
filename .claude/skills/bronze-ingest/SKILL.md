@@ -65,6 +65,10 @@ spark:
     `spark.sql.parquet.compression.codec` = `snappy`;
   - `spark.sparkContext.setLogLevel("ERROR")`.
 - No other logic. No data access. Docstrings on every function.
+- Since iceberg-setup v1 (2026-11-30) this file also sets the worker Python (`PYSPARK_PYTHON` =
+  `sys.executable` for local runs), configures the Iceberg catalog when `pipeline.yaml` has an `iceberg`
+  section, and has `resolve_uri()` and `iceberg_catalog()`. Those parts are owned by
+  `.claude/skills/iceberg-setup/SKILL.md`: when syncing this file with THIS skill, keep them unchanged.
 
 ## Step 3 - `src/bronze/bronze_ingest.py`
 
@@ -224,3 +228,5 @@ python src/bronze/bronze_ingest.py verify
      5 h 30 min early on an India-time machine; confirmed with PySpark 4);
   2. `WriteError` class for Phase 2 failures instead of matching "write failed" in the message text.
   No change to paths, partitions, columns or the control log format.
+- v1.2 (2026-11-30): documentation only - `spark_session.py` is now shared with the iceberg-setup skill
+  (worker Python, Iceberg catalog); Bronze behaviour unchanged. No script change needed for Bronze.

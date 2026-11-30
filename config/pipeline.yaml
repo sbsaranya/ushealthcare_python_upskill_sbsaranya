@@ -1,6 +1,6 @@
 # pipeline.yaml - paths and Spark settings for the lake layers (Bronze, Silver, Gold).
 # Local paths are project-relative. Moving to AWS later = change the roots to s3:// paths.
-version: 1
+version: 2
 paths:
   export_root: data/export/payer        # written by sqlserver_exporter.py
   lake_root: data/lake                  # bronze/, silver/, gold/, _control/ live under here
@@ -9,3 +9,9 @@ spark:
   app_name_prefix: us-healthcare-de
   shuffle_partitions: 4                 # small data: keep tasks few
   session_time_zone: UTC
+iceberg:
+  catalog: lake                       # SQL names: lake.<namespace>.<table>, e.g. lake.silver.member
+  catalog_type: hadoop                # local: tables are folders under the warehouse. AWS later: glue
+  warehouse: data/lake                # namespace "silver" -> data/lake/silver/, "sandbox" -> data/lake/sandbox/
+  local_jar: jars/iceberg-spark-runtime-4.1_2.13-1.11.0.jar   # local only; AWS Glue 6.0 has Iceberg built in
+  format_version: 2                   # v2, not v3: Athena cannot read v3 tables
