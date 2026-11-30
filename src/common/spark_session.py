@@ -91,7 +91,7 @@ def iceberg_catalog(cfg: dict) -> str:
 
 
 def get_spark(app_suffix: str, cfg: dict):
-    """Create (or reuse) the SparkSession with the pipeline settings; master, worker Python and Iceberg jar only if no session is active."""
+    """Create (or reuse) the SparkSession with the pipeline settings; master, worker Python and Iceberg jar (driver class path) only if no session is active."""
     from pyspark.sql import SparkSession
 
     spark_cfg = cfg["spark"]
@@ -118,7 +118,9 @@ def get_spark(app_suffix: str, cfg: dict):
                         shown = jar.as_posix()
                     raise SystemExit(f"ERROR: Iceberg jar not found: {shown}. "
                                      "Download it into jars/ (see iceberg-setup skill).")
-                builder = builder.config("spark.jars", resolve_uri(ice["local_jar"]))
+                # Plain path via driver class path (not spark.jars): spark.jars copies the jar to %TEMP%,
+                # which Windows keeps locked at shutdown (ShutdownHookManager ERROR, ~46 MB left behind).
+                builder = builder.config("spark.driver.extraClassPath", resolve_path(ice["local_jar"]))
             builder = builder.config("spark.sql.extensions",
                                      "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions")
         cat = ice["catalog"]

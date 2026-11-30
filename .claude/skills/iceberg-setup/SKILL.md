@@ -93,7 +93,12 @@ Keep every existing setting. Add, in this order:
    - Local runs (no active session):
      - `local_jar` set -> resolve it; if the file does not exist ->
        `SystemExit("ERROR: Iceberg jar not found: <project-relative path>. Download it into jars/ (see iceberg-setup skill).")`;
-       else `.config("spark.jars", resolve_uri(local_jar))`.
+       else `.config("spark.driver.extraClassPath", resolve_path(local_jar))` - a plain path, not a URI.
+     - Do NOT use `spark.jars`: it copies the jar into a `spark-*` folder in `%TEMP%`, and on Windows the
+       JVM still has that copy locked at shutdown, so Spark logs `ERROR ShutdownHookManager: Exception
+       while deleting Spark temp dir` after every run and leaves ~46 MB behind each time. With
+       `spark.driver.extraClassPath` the jar is used in place from `jars/` (local mode = one JVM, so the
+       driver class path is enough) and nothing is copied.
      - `.config("spark.sql.extensions", "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions")`
    - Always (local and Glue):
      - `.config(f"spark.sql.catalog.{catalog}", "org.apache.iceberg.spark.SparkCatalog")`
@@ -220,6 +225,7 @@ python src\bronze\bronze_ingest.py verify --date 2026-11-29
 - Never create Iceberg tables outside the configured catalog, or with format-version 3.
 - Never read or print real data. `show()` is allowed only for the toy table in the smoke test.
 - Never download jars or install packages; tell the user if the jar is missing.
+- Never load the local jar with `spark.jars` (Windows temp-folder lock); use `spark.driver.extraClassPath`.
 - Never run the scripts or start Spark yourself.
 
 ## Change log
@@ -228,3 +234,7 @@ python src\bronze\bronze_ingest.py verify --date 2026-11-29
   extensions locally; catalog always), `resolve_uri()` for Windows `file:` URIs, two-line fix in
   `tools/spark_smoke_test.py`, new `tools/iceberg_smoke_test.py` (toy SCD2 MERGE, snapshots, time travel,
   ADD COLUMN, folder listing, cleanup).
+- v1.1 (2026-11-30): after the first run - load the local Iceberg jar with `spark.driver.extraClassPath`
+  (plain path) instead of `spark.jars`. `spark.jars` copied the jar to `%TEMP%`; Windows kept it locked,
+  so every run ended with a ShutdownHookManager ERROR and left a ~46 MB temp folder. Only
+  `get_spark()` changes; smoke test results (all 9 steps PASS) and Bronze verify unaffected.
