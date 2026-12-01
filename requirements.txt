@@ -17,3 +17,4 @@ SQLAlchemy==2.1.8
 typing_extensions==4.16.0
 tzdata==2026.6
 urllib3==2.8.0
+pytest==9.2.0

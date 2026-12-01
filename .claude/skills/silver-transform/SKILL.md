@@ -1,6 +1,6 @@
 ---
 name: silver-transform
-description: Use when the user wants to build or update the Silver layer of the us-healthcare-de lake (Bronze Parquet -> clean, deduplicate, validate -> SCD2 Iceberg tables), run its dry-run plan, or add its pytest tests. Built in steps; this version (v0.1) covers step A1 - read Bronze + CLEAN + `plan` dry run for the 5 reference datasets. Creates src/silver/ and tests/silver/.
+description: Use when the user wants to build or update the Silver layer of the us-healthcare-de lake (Bronze Parquet -> clean, deduplicate, validate -> SCD2 Iceberg tables), run its dry-run plan, or add its pytest tests. Built in steps; this version (v0.1.1) covers step A1 - read Bronze + CLEAN + `plan` dry run for the 5 reference datasets. Creates src/silver/ and tests/silver/.
 ---
 
 # Silver Transform
@@ -50,6 +50,10 @@ Part A datasets, in this order: `product`, `plan`, `account`, `account_plan`, `t
   higher-order functions such as `F.transform`). **No Python UDFs, no pandas UDFs, no `.rdd`, no
   `.collect()` of data rows** (collecting small COUNT results is fine). Reason: speed, AWS Glue best
   practice, and no Python worker processes.
+- **Never build a DataFrame from Python data** (`spark.createDataFrame(...)`, also not an empty one) in
+  `src/silver/`. Such a frame is a Python RDD: every Spark task reading it starts a Python worker
+  process, and on Windows each one is a NEW process (~1-3 s each, dozens per query). Build empty frames
+  in the JVM instead: `df.limit(0).select(<typed NULL literals>)`. (Found in v0.1: one test took minutes.)
 - Each function small, with a docstring that also says in one line what the T-SQL equivalent would be
   (e.g. `"""... T-SQL: LTRIM(RTRIM(col)), NULLIF(col, '')"""`) - the user is a SQL developer learning PySpark.
 - Type hints on public functions. No global Spark session in `clean.py` (functions receive DataFrames).
@@ -103,6 +107,8 @@ Applied only to business columns. Steps in this order; each step is its own func
 after_value STRING, is_sensitive BOOLEAN`.
 `record_key` = primary key columns from `datasets.yaml` joined with `|` (cast to string).
 Sensitive column -> `before_value` and `after_value` NULL, `is_sensitive = true`.
+An empty clean log (a step changed nothing) = `df.limit(0).select([F.lit(None).cast(f.dataType).alias(f.name) for f in LOG_SCHEMA.fields])`
+(T-SQL: `SELECT ... WHERE 1 = 0`), never `createDataFrame([], LOG_SCHEMA)`.
 
 ### DERIVE (after cleaning, same function call)
 Adds new columns; source columns stay unchanged. Logged in the plan output as counts
@@ -170,8 +176,11 @@ derived columns:
   `spark` fixture using `get_spark("pytest", load_pipeline_config())` with
   `spark.sql.shuffle.partitions = 1`; stop it at session end. A `rules` fixture loading the real
   `config/silver_rules.yaml`.
-- `tests/silver/test_clean.py` - small made-up DataFrames built with `spark.createDataFrame`
-  (toy values only, never real data). One test each:
+- `tests/silver/test_clean.py` - small made-up DataFrames (toy values only, never real data), built
+  with a helper `toy_df(spark, rows, ddl)` that runs SQL `SELECT CAST(c AS type) AS c, ... FROM VALUES
+  (...), (...) AS t(c1, c2, ...)` (helper `sql_literal`: None -> NULL, `date` -> DATE'YYYY-MM-DD',
+  text -> quoted with `'` doubled). NOT `spark.createDataFrame` - it makes a Python RDD (see Code rules);
+  VALUES stays in the JVM. One test each:
   1. `trim` + `empty_to_null`: `"  Active "` -> `"Active"`, `"   "` -> NULL; both logged with the right rule.
   2. `null_token`: `"N/A"` -> NULL; `"None"` unchanged; `"N/A (not state-filed)"` in `FILING_STATE_CODE`
      not touched by null_token.
@@ -209,3 +218,7 @@ python src\silver\silver_build.py plan
   `clean.py` (trim, empty_to_null, null tokens, value maps, upper case, ZIP for part B; derive:
   NAICS / X12 split, not-state-filed flag, copay parsing, tiers list, STATUS_DERIVED), `silver_build.py`
   `plan` (dry run, counts only), pytest (8 cleaning tests, toy data). Writes nothing.
+- v0.1.1 (2026-12-01): no Python RDDs. `_empty_log` built in the JVM (`limit(0)` + typed NULLs) instead of
+  `createDataFrame([], ...)`; tests build toy frames with SQL VALUES (`toy_df`) instead of
+  `createDataFrame`. Reason: on Windows every task over a Python RDD started a new Python process, so
+  one test took minutes. Same logic and results (8 tests pass in ~11 s on Linux).

@@ -57,8 +57,11 @@ def _null_str() -> Column:
 
 
 def _empty_log(df: DataFrame) -> DataFrame:
-    """Empty clean log with the right schema."""
-    return df.sparkSession.createDataFrame([], LOG_SCHEMA)
+    """Empty clean log with the right schema, built in the JVM (no Python RDD, no Python worker processes).
+
+    T-SQL: SELECT ... WHERE 1 = 0
+    """
+    return df.limit(0).select([F.lit(None).cast(f.dataType).alias(f.name) for f in LOG_SCHEMA.fields])
 
 
 def _union(logs: list, df: DataFrame) -> DataFrame:
