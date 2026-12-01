@@ -1,6 +1,6 @@
 ---
 name: silver-transform
-description: Use when the user wants to build or update the Silver layer of the us-healthcare-de lake (Bronze Parquet -> clean, deduplicate, validate -> SCD2 Iceberg tables), run its dry-run plan, or add its pytest tests. Built in steps; this version (v0.1.1) covers step A1 - read Bronze + CLEAN + `plan` dry run for the 5 reference datasets. Creates src/silver/ and tests/silver/.
+description: Use when the user wants to build or update the Silver layer of the us-healthcare-de lake (Bronze Parquet -> clean, deduplicate, validate -> SCD2 Iceberg tables), run its dry-run plan, or add its pytest tests. Built in steps; this version (v0.2) covers steps A1 + A2 - read Bronze, CLEAN, DEDUPLICATE + row hash, and the `plan` dry run for the 5 reference datasets. Creates src/silver/ and tests/silver/.
 ---
 
 # Silver Transform
@@ -17,13 +17,14 @@ It is built in steps. Each step adds to the same files (sync in place):
 
 | Step | Skill version | Adds |
 |---|---|---|
-| **A1** | **v0.1 (this)** | read Bronze, **CLEAN** (incl. derived columns), `plan` dry run, pytest for cleaning |
-| A2 | v0.2 | DEDUPLICATE + row hash |
+| A1 | v0.1 / v0.1.1 | read Bronze, **CLEAN** (incl. derived columns), `plan` dry run, pytest for cleaning |
+| **A2** | **v0.2 (this)** | **DEDUPLICATE** + **row hash**; source audit columns treated as lineage |
 | A3 | v0.3 | VALIDATE (part A rules) |
 | A4 | v0.4 | SCD2 MERGE + writes, `run` / `verify` / `rebuild` |
 | B  | v1.x | subscriber, member, member_enrollment, coverage_transaction |
 
-**v0.1 writes NOTHING** (no tables, no files except the log file). It reads, cleans in memory and prints counts.
+**v0.2 still writes NOTHING** (no tables, no files except the log file). It reads, cleans, hashes and
+deduplicates in memory and prints counts. Rejected rows are only counted until A4 writes them.
 
 Part A datasets, in this order: `product`, `plan`, `account`, `account_plan`, `transaction_code`.
 
@@ -38,7 +39,8 @@ Part A datasets, in this order: `product`, `plan`, `account`, `account_plan`, `t
    `src/common/spark_session.py`, `src/bronze/bronze_ingest.py` (for its logging style, lineage column
    names and how it reads `datasets.yaml`) and `tools/bronze_sql.py`.
 2. Files of this skill: `src/silver/silver_build.py`, `src/silver/silver_io.py`, `src/silver/clean.py`,
-   `tests/silver/conftest.py`, `tests/silver/test_clean.py`, `pytest.ini`.
+   `src/silver/dedup.py`, `tests/silver/conftest.py`, `tests/silver/toy.py`, `tests/silver/test_clean.py`,
+   `tests/silver/test_dedup.py`, `pytest.ini`.
    Create a file only if it does not exist. If it exists, edit it only when the user says "sync" or
    "update": compare with this SKILL.md, list the differences, edit in place. Never create copies.
 3. Never edit any other file (configs, Bronze, loader, exporter, schema reader, spark_session.py,
@@ -78,7 +80,12 @@ Part A datasets, in this order: `product`, `plan`, `account`, `account_plan`, `t
   `spark.read.option("basePath", <bronze>/<dataset>).parquet(<bronze>/<dataset>/export_date=<d>)`
   (basePath keeps `export_date` as a column). Missing folder -> `SystemExit` with the path.
 - `LINEAGE = ["ingest_run_id", "ingest_ts", "export_run_id", "source_path", "export_date"]`
-  (the Bronze lineage columns, lower case). Business columns = all other columns.
+  (the Bronze lineage columns, lower case).
+- `SOURCE_AUDIT = ["LOAD_RUN_ID", "LOAD_TS", "SOURCE_FILE"]` (v0.2): the SQL Server audit columns added by
+  sqlserver_loader.py and carried through export and Bronze. They change on EVERY reload, so they are
+  lineage, not business data: never cleaned, never in the row hash, kept on the row for traceability.
+- `NON_BUSINESS = LINEAGE + SOURCE_AUDIT`. Business columns = all columns not in `NON_BUSINESS`.
+  (v0.1 counted the 3 audit columns as business columns: product showed 17 instead of 14.)
 - `as_of_date(rules, export_date) -> str`: `settings.as_of_date_override` if set, else the export date.
 
 ## `src/silver/clean.py` - the CLEAN step
@@ -87,7 +94,8 @@ Public entry point:
 def clean_dataset(df, dataset: str, rules: dict, ds_cfg: dict, sensitive: set[str], as_of: str)
     -> tuple[DataFrame, DataFrame]:   # (cleaned df, clean_log df)
 ```
-Applied only to business columns. Steps in this order; each step is its own function and
+Applied only to business columns (v0.2: `clean.business_columns()` and `clean.string_columns()` exclude
+`NON_BUSINESS` = lineage + source audit). Steps in this order; each step is its own function and
 **each step records its own changes** in the clean log:
 
 | # | Step (rule name in the log) | Applies to | What |
@@ -137,6 +145,61 @@ Adds new columns; source columns stay unchanged. Logged in the plan output as co
   - `RETRO_FLAG_DERIVED` (coverage_transaction, part B): skip when the dataset is not present.
 - Derive config for a dataset not in the df's columns -> skip quietly (count `skipped`).
 
+## `src/silver/dedup.py` - the DEDUPLICATE step (v0.2)
+Runs on the CLEANED frame (after `clean_dataset`). Three public functions; `deduplicate()` calls them in order.
+
+### 1. Row hash - `add_row_hash(df, hash_cols: list) -> DataFrame`
+Adds `row_hash STRING` (64 hex characters):
+```
+row_hash = sha2( concat_ws(<U+001F>, <part for each column in sorted(hash_cols)>), 256 )
+part     = CASE WHEN col IS NULL THEN NULL ELSE concat('<COL>=', <value as text>) END
+```
+- **`hash_cols` = the business columns of the BRONZE frame** (before cleaning), passed in by
+  silver_build.py. So the hash covers the cleaned SOURCE values only. It never includes lineage, source
+  audit columns, or DERIVED columns. Reason for derived: `STATUS_DERIVED` changes when time passes
+  (Pending -> Active) without any source change; it must not create a new SCD2 version.
+- **Sorted column names**: the hash does not depend on column order in the file.
+- **NULL parts are skipped** (`concat_ws` drops NULLs). A new column that is NULL on a row therefore does
+  not change that row's hash - needed for the COBRA enhancement (new columns, NULL for most rows).
+  The `COL=` prefix keeps `A=x` and `B=x` different.
+- Value as text: `cast("string")` for strings, numbers, decimals and dates (ISO `YYYY-MM-DD`);
+  booleans `true`/`false`; arrays (not expected in hash_cols) `array_join(..., ",")`.
+- Separator: the unit-separator character U+001F (`"\u001f"`), which does not occur in the data.
+- T-SQL: `HASHBYTES('SHA2_256', CONCAT_WS(CHAR(31), 'COL1=' + c1, 'COL2=' + c2, ...))` (CONCAT_WS skips NULLs there too).
+
+### 2. Exact duplicates - `drop_exact_duplicates(df) -> (df, stats)`
+Rows with the same `row_hash` are the same record (the hash covers every business column, including
+the key). Keep one:
+```python
+w = Window.partitionBy("row_hash").orderBy(F.col("source_path").asc_nulls_last(), F.col("ingest_ts").asc_nulls_last())
+df.withColumn("_rn", F.row_number().over(w)).where("_rn = 1").drop("_rn")
+```
+(order by the lineage columns that exist; if none exist - toy frames - order by `row_hash`).
+`stats = {"exact_duplicate_rows_dropped": n, "exact_duplicate_groups": g}`.
+T-SQL: `ROW_NUMBER() OVER (PARTITION BY row_hash ORDER BY source_path) = 1`.
+
+### 3. Key conflicts - `split_key_conflicts(df, pk: list) -> (valid_df, conflict_df, stats)`
+After exact duplicates are gone, two rows with the SAME primary key are two DIFFERENT versions of one
+record in one snapshot -> we cannot know which is right -> **all rows of that key are rejected**
+(rule `GEN-02`, REJECT):
+```python
+w = Window.partitionBy(*pk)
+df = df.withColumn("_versions", F.count(F.lit(1)).over(w))
+```
+- Rows with any primary-key column NULL are NOT checked here (`_versions` forced to 1); rule `GEN-01`
+  rejects them in A3.
+- `conflict_df` = rows with `_versions > 1`, plus two columns that every rejected row will carry
+  (A3 adds more reasons, A4 writes them):
+  `reject_rules ARRAY<STRING>` = `["GEN-02"]`,
+  `reject_reasons ARRAY<STRING>` = `["DUP_KEY_CONFLICT: <n> different versions of this key in one snapshot"]`.
+- `valid_df` = the other rows (without `_versions`).
+- `stats = {"conflict_keys": k, "conflict_rows": r}`.
+- T-SQL: `COUNT(*) OVER (PARTITION BY key) > 1` (after removing exact duplicates).
+
+### `deduplicate(df, hash_cols, pk) -> (valid_df, conflict_df, stats)`
+`add_row_hash` -> `drop_exact_duplicates` -> `split_key_conflicts`; stats merged into one dict, plus
+`hash_columns = len(hash_cols)`, `distinct_hashes`, `rows_in`, `rows_valid`.
+
 ## `src/silver/silver_build.py` - command line
 ```
 python src/silver/silver_build.py plan                          # latest Bronze date common to the 5 datasets
@@ -147,8 +210,9 @@ python src/silver/silver_build.py plan --date 2026-11-29 --dataset plan
 - Default date = `latest_common_date` (NOT today's date).
 - Logging like `bronze_ingest.py`: console + a log file `silver_build_<run_id>.log` in the same `LOG_DIR` it uses;
   `run_id` = `silver_` + UTC timestamp `YYYYMMDDTHHMMSSZ`.
-- Flow per dataset in PART_A order: `read_bronze` -> `clean_dataset` -> print the plan block.
-  Use `df.cache()` for the cleaned df and the log df inside the loop; `unpersist()` after.
+- Flow per dataset in PART_A order: `read_bronze` -> `clean_dataset` -> `deduplicate(cleaned,
+  hash_cols=business_columns(bronze), pk)` -> print the plan block.
+  Cache the cleaned df, the clean log and the valid / conflict frames inside the loop; `unpersist()` after.
 - `spark.stop()` in `finally`.
 
 ### Plan output (counts only)
@@ -167,7 +231,17 @@ derived columns:
   after mapping (and how many tier values are not in the `coverage_tier` map targets -> `unknown`).
 - For `STATUS_DERIVED` print counts per value and how many rows differ from the source status column
   (`ACCOUNT_STATUS` / `PLAN_STATUS` / `SELECTION_STATUS`) - a count only; the rule is in A3.
-- Final summary table: one line per dataset (rows, changes, derived columns added) and
+- v0.2 adds, after the derived-columns lines (counts only):
+```
+dedup:
+  hash columns ......... 14   (business source columns; lineage, audit and derived excluded)
+  distinct row hashes .. 2
+  exact duplicates ..... 0 rows dropped in 0 groups
+  key conflicts ........ 0 keys / 0 rows -> rejected (GEN-02)
+  rows after dedup ..... 2 valid, 0 rejected so far
+```
+- Final summary table: one line per dataset (rows, changes, derived columns added, duplicates dropped,
+  conflict rows, valid rows) and
   `PLAN: OK (nothing written)`. Exit 0. Any error -> `PLAN: FAIL <dataset>: <class>: <first line>`, exit 1.
 
 ## Tests - `tests/silver/` and `pytest.ini`
@@ -176,6 +250,9 @@ derived columns:
   `spark` fixture using `get_spark("pytest", load_pipeline_config())` with
   `spark.sql.shuffle.partitions = 1`; stop it at session end. A `rules` fixture loading the real
   `config/silver_rules.yaml`.
+- `tests/silver/toy.py` (v0.2): the shared helpers `sql_literal` and `toy_df` MOVED here from
+  test_clean.py (same code), so every test file imports them: `from toy import toy_df`.
+  conftest.py adds the `tests/silver` folder to `sys.path`.
 - `tests/silver/test_clean.py` - small made-up DataFrames (toy values only, never real data), built
   with a helper `toy_df(spark, rows, ddl)` that runs SQL `SELECT CAST(c AS type) AS c, ... FROM VALUES
   (...), (...) AS t(c1, c2, ...)` (helper `sql_literal`: None -> NULL, `date` -> DATE'YYYY-MM-DD',
@@ -195,6 +272,20 @@ derived columns:
   7. tiers list: `"EE / EE+Children / Family"` -> `["EE", "EE+Child(ren)", "Family"]`.
   8. `STATUS_DERIVED` with as_of `2026-11-29`: effective 2026-12-01 -> Pending; termination
      2026-11-28 -> Termed; termination 2026-11-29 -> Active; termination NULL -> Active.
+- `tests/silver/test_dedup.py` (v0.2), toy frames via `toy_df` only:
+  1. NULL is skipped: `(K1, 'a')` with columns `[ID, A]` and `(K1, 'a', NULL)` with `[ID, A, B]` -> same hash
+     (a new all-NULL column does not create a version).
+  2. column order does not matter: the same values in columns `[ID, A, B]` and `[B, ID, A]` -> same hash;
+     changing one value -> different hash; `A='x', B=NULL` vs `A=NULL, B='x'` -> different hashes.
+  3. only `hash_cols` count: two rows differing only in `LOAD_TS` / `ingest_ts` / `STATUS_DERIVED`
+     (not in hash_cols) -> same hash.
+  4. exact duplicates: 3 identical rows + 1 other -> 2 rows remain, `exact_duplicate_rows_dropped = 2`,
+     `exact_duplicate_groups = 1`.
+  5. key conflict: K1 twice with different values + K2 once -> conflict_df has the 2 K1 rows with
+     `reject_rules == ["GEN-02"]` and a reason starting `DUP_KEY_CONFLICT`; valid_df has only K2.
+  6. both: K1 = 2 identical rows + 1 different row -> exact dedup leaves 2 versions -> both rejected
+     (`conflict_rows = 2`, `exact_duplicate_rows_dropped = 1`).
+  7. NULL key: two rows with `ID` NULL and different values -> NOT in conflict_df (GEN-01 handles them in A3).
 - Test style: assert on collected values of the TOY frames (allowed - toy data). Clear assert messages.
 
 ## Hand over (do not run)
@@ -206,6 +297,7 @@ pip show pytest            # then add  pytest==<version>  to requirements.txt
 python -m pytest tests/silver
 python src\silver\silver_build.py plan
 ```
+(v0.2: pytest is already in requirements.txt - skip `pip install pytest`.)
 
 ## Never
 - Never write tables, files (except the log file) or the clean log to disk in v0.1.
@@ -218,6 +310,12 @@ python src\silver\silver_build.py plan
   `clean.py` (trim, empty_to_null, null tokens, value maps, upper case, ZIP for part B; derive:
   NAICS / X12 split, not-state-filed flag, copay parsing, tiers list, STATUS_DERIVED), `silver_build.py`
   `plan` (dry run, counts only), pytest (8 cleaning tests, toy data). Writes nothing.
+- v0.2 (2026-12-01): step A2 - `dedup.py` (NULL-skipping, sorted-column SHA-256 `row_hash` over the
+  Bronze business source columns; exact duplicates with ROW_NUMBER over row_hash; same-key conflicts
+  rejected with GEN-02 and `reject_rules` / `reject_reasons` arrays); `SOURCE_AUDIT` columns
+  (LOAD_RUN_ID, LOAD_TS, SOURCE_FILE) treated as lineage (found in the A1 plan: product 17 columns
+  instead of 14); plan prints dedup counts; `tests/silver/toy.py` shared helpers; 7 dedup tests.
+  Still writes nothing.
 - v0.1.1 (2026-12-01): no Python RDDs. `_empty_log` built in the JVM (`limit(0)` + typed NULLs) instead of
   `createDataFrame([], ...)`; tests build toy frames with SQL VALUES (`toy_df`) instead of
   `createDataFrame`. Reason: on Windows every task over a Python RDD started a new Python process, so

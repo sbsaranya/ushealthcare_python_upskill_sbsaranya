@@ -7,6 +7,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src" / "common"))
 sys.path.insert(0, str(ROOT / "src" / "silver"))
+sys.path.insert(0, str(ROOT / "tests" / "silver"))   # shared helpers: from toy import toy_df
 
 
 @pytest.fixture(scope="session")

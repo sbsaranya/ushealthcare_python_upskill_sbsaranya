@@ -18,6 +18,10 @@ DATASETS_CONFIG = PROJECT_ROOT / "config" / "datasets.yaml"
 
 PART_A = ["product", "plan", "account", "account_plan", "transaction_code"]
 LINEAGE = ["ingest_run_id", "ingest_ts", "export_run_id", "source_path", "export_date"]
+# SQL Server audit columns (added by sqlserver_loader.py, carried through export and Bronze). They change on
+# every reload, so they are lineage, not business data: never cleaned, never hashed, kept for traceability.
+SOURCE_AUDIT = ["LOAD_RUN_ID", "LOAD_TS", "SOURCE_FILE"]
+NON_BUSINESS = LINEAGE + SOURCE_AUDIT
 REQUIRED_RULE_SECTIONS = ("settings", "clean", "derive", "business", "rules")
 _DATE_FOLDER = re.compile(r"^export_date=(\d{4}-\d{2}-\d{2})$")
 

@@ -12,7 +12,7 @@ from pyspark.sql import Column, DataFrame
 from pyspark.sql import functions as F
 from pyspark.sql.types import BooleanType, StringType, StructField, StructType
 
-from silver_io import LINEAGE
+from silver_io import NON_BUSINESS
 
 LOG_SCHEMA = StructType([
     StructField("dataset", StringType()), StructField("record_key", StringType()),
@@ -42,13 +42,13 @@ class Ctx:
 # Helpers
 # --------------------------------------------------------------------------- #
 def business_columns(df: DataFrame) -> list:
-    """All columns except the Bronze lineage columns."""
-    return [c for c in df.columns if c not in LINEAGE]
+    """All columns except the Bronze lineage columns and the source audit columns (NON_BUSINESS)."""
+    return [c for c in df.columns if c not in NON_BUSINESS]
 
 
 def string_columns(df: DataFrame) -> list:
-    """Business columns of string type. T-SQL: columns of type VARCHAR/NVARCHAR."""
-    return [f.name for f in df.schema.fields if f.name not in LINEAGE and isinstance(f.dataType, StringType)]
+    """Business columns of string type (lineage and source audit excluded). T-SQL: columns of type VARCHAR/NVARCHAR."""
+    return [f.name for f in df.schema.fields if f.name not in NON_BUSINESS and isinstance(f.dataType, StringType)]
 
 
 def _null_str() -> Column:

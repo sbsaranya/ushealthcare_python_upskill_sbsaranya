@@ -1,4 +1,4 @@
-"""Silver build (v0.1): `plan` dry run - read Bronze, CLEAN + DERIVE in memory, print counts. Writes nothing.
+"""Silver build (v0.2): `plan` dry run - read Bronze, CLEAN + DERIVE + DEDUPLICATE in memory, print counts. Writes nothing.
 
     python src/silver/silver_build.py plan                          # latest Bronze date common to the 5 datasets
     python src/silver/silver_build.py plan --date 2026-11-29
@@ -22,6 +22,7 @@ from spark_session import get_spark, load_pipeline_config  # noqa: E402
 
 import silver_io as sio  # noqa: E402
 from clean import business_columns, clean_dataset, derive_report, string_columns  # noqa: E402
+from dedup import deduplicate  # noqa: E402
 
 log = logging.getLogger("silver_build")
 MAX_MSG = 300
@@ -69,6 +70,7 @@ def plan_dataset(spark, cfg: dict, rules: dict, dscfg: dict, dataset: str, expor
     bronze = sio.read_bronze(spark, cfg, dataset, export_date)
     cleaned, clog = clean_dataset(bronze, dataset, rules, ds_cfg, sensitive, as_of)
     cleaned, clog = cleaned.cache(), clog.cache()
+    valid = conflict = None
     try:
         rows = cleaned.count()
         total, by_rule, by_col = change_counts(clog)
@@ -85,10 +87,23 @@ def plan_dataset(spark, cfg: dict, rules: dict, dscfg: dict, dataset: str, expor
         log.info("derived columns (%d added):", added)
         for line in derive_report(cleaned, dataset, rules):
             log.info("%s", line)
+        valid, conflict, st = deduplicate(cleaned, business_columns(bronze), list(ds_cfg.get("primary_key") or []))
+        valid, conflict = valid.cache(), conflict.cache()
+        log.info("dedup:")
+        log.info("  hash columns ......... %d   (business source columns; lineage, audit and derived excluded)",
+                 st["hash_columns"])
+        log.info("  distinct row hashes .. %d", st["distinct_hashes"])
+        log.info("  exact duplicates ..... %d rows dropped in %d groups",
+                 st["exact_duplicate_rows_dropped"], st["exact_duplicate_groups"])
+        log.info("  key conflicts ........ %d keys / %d rows -> rejected (GEN-02)",
+                 st["conflict_keys"], st["conflict_rows"])
+        log.info("  rows after dedup ..... %d valid, %d rejected so far", st["rows_valid"], st["conflict_rows"])
     finally:
-        cleaned.unpersist()
-        clog.unpersist()
-    return {"rows": rows, "changes": total, "derived": added}
+        for frame in (cleaned, clog, valid, conflict):
+            if frame is not None:
+                frame.unpersist()
+    return {"rows": rows, "changes": total, "derived": added,
+            "dupes": st["exact_duplicate_rows_dropped"], "conflicts": st["conflict_rows"], "valid": st["rows_valid"]}
 
 
 def run_plan(export_date, only_dataset) -> int:
@@ -113,7 +128,8 @@ def run_plan(export_date, only_dataset) -> int:
         spark.stop()
     log.info("== summary")
     for dataset, s in summary.items():
-        log.info("%-18s rows=%-7d changes=%-6d derived columns added=%d", dataset, s["rows"], s["changes"], s["derived"])
+        log.info("%-18s rows=%-7d changes=%-6d derived added=%-3d duplicates dropped=%-5d conflict rows=%-5d valid=%d",
+                 dataset, s["rows"], s["changes"], s["derived"], s["dupes"], s["conflicts"], s["valid"])
     if failed:
         return 1
     log.info("PLAN: OK (nothing written)")
@@ -122,7 +138,7 @@ def run_plan(export_date, only_dataset) -> int:
 
 def main() -> int:
     """Parse the command line and run `plan`. Exit code 0 on success, 1 on any failure."""
-    parser = argparse.ArgumentParser(description="Silver build (v0.1: plan only)")
+    parser = argparse.ArgumentParser(description="Silver build (v0.2: plan only)")
     sub = parser.add_subparsers(dest="command", required=True)
     p_plan = sub.add_parser("plan", help="dry run: read Bronze, clean, print counts; writes nothing")
     p_plan.add_argument("--date", help="Bronze export date YYYY-MM-DD (default: latest date common to the 5 datasets)")
